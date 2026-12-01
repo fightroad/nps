@@ -1,6 +1,11 @@
-# NPS 客户端 GUI (Wails v3 版本)
+# NPS 客户端 GUI (MyGo 原生 UI 版本)
 
-基于 [Wails v3](https://v3.wails.io/)（beta）构建的 NPS 客户端图形界面。
+基于 [MyGo](https://github.com/egoist/mygo) 构建的 NPS 客户端图形界面。
+界面由 Go 代码用 `ui` 包直接绘制，不启动 WebView，也不需要 Node.js/Yarn：
+
+- 纯 Go、无 cgo，任意平台可交叉编译
+- 不需要 WebView2（Windows）或 WebKitGTK（Linux）
+- 启动更快、内存占用更低，单个二进制约 22 MB
 
 ## 快捷命令格式
 
@@ -21,107 +26,122 @@ bnBzOk15U2VydmVyfDEyNy4wLjAuMTo4MDI0fG15a2V5MTIzfGZhbHNl
 
 ## 前置要求
 
-- Go 1.25+（wails v3 最低要求）
-- Node.js 16+
-- Yarn
-- Wails v3 CLI（wails3）
+- Go 1.27.3+（MyGo 的要求，`go` 命令会按 `go.mod` 自动切换工具链）
 
-安装 Wails CLI：
+MyGo CLI 通过 `go.mod` 的 `tool` 指令锁定版本，无需单独安装：
 
-```bash
-go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0-beta.12
+```powershell
+go tool mygo version
 ```
 
 ## 启动 / 调试
 
-### 开发模式（热重载）
-
-```bash
+```powershell
 cd cmd/npc/npc-gui
 
-# 启动开发模式：自动执行前端依赖安装、bindings 生成、yarn build:dev、
-# Go 编译并运行应用（无需手动 yarn build）
-# Vite 端口默认为 9245，自定义端口用 -port（如 -port 34115）
-wails3 dev
+# 编译并启动应用；修改 Go 代码后自动重新编译、重启
+go tool mygo dev
 ```
 
-### 构建
+## 构建
 
-```bash
+```powershell
 cd cmd/npc/npc-gui
 
-# 构建当前平台（前端构建 + bindings 生成 + Go 编译自动完成）
-wails3 build --tags npcgui
+# Windows PowerShell
+$env:GOFLAGS = "-tags=npcgui"
+go tool mygo build
+
+# macOS / Linux
+GOFLAGS="-tags=npcgui" go tool mygo build
 ```
 
-产物输出到 `bin/` 目录（如 Windows 为 `bin/npc-gui.exe`）。
+产物输出到 `bin/<os>-<arch>/`：
+
+- Windows：`npc-gui.exe`，以及 `npc-gui-setup-<version>-<arch>.exe` 安装器
+- macOS：`npc-gui.app` 与 `.dmg`
+- Linux：`npc-gui` 可执行文件、desktop entry、deb/rpm 等
+
+只要可执行文件时：
+
+```powershell
+go tool mygo build -skip-installer -skip-dmg
+```
 
 ### 跨平台构建
 
-通过 `GOOS`/`GOARCH` 环境变量指定目标平台：
+MyGo 不使用 cgo，任意平台都可以交叉编译：
 
-```bash
-# Windows amd64（在非 Windows 上需 Docker 镜像 wails-cross 支持 CGO 交叉编译）
-GOOS=windows GOARCH=amd64 wails3 build --tags npcgui
-
-# macOS
-GOOS=darwin GOARCH=arm64 wails3 build --tags npcgui
-
-# Linux（需要 libgtk-3-dev / libwebkit2gtk-4.1-dev）
-GOOS=linux GOARCH=amd64 wails3 build --tags npcgui
+```powershell
+$env:GOFLAGS = "-tags=npcgui"
+go tool mygo build -platform darwin/universal,windows/amd64,linux/amd64
 ```
 
-### 打包安装包
+## 减小体积
 
-```bash
-# Windows NSIS 安装器（需要 makensis）
-wails3 package
+`mygo build` 默认已经带 `-trimpath -ldflags "-s -w"`，Go 层面的常规优化不需要再做。
+当前 `npc-gui.exe` 约 22 MB，大致构成：
 
-# 或指定安装范围（user = 免 UAC 按用户安装）
-wails3 package INSTALL_SCOPE=user
-```
+- Go 运行时、类型信息与 pclntab：约 15 MB（Go 程序必需，无法去掉）
+- mygo 框架（原生 UI、文本排版）：约 3 MB（最小 mygo 原生应用约 10.5 MB）
+- NPS 客户端依赖（TLS / GM TLS、KCP + FEC、beego 日志等）：其余
 
-### 手动生成前端绑定
+还可以做的：
 
-Go 侧绑定方法签名变更后，重新生成前端 bindings：
+1. **不链接 WebView 支持**（Windows，本程序只用原生 UI）：
 
-```bash
-cd cmd/npc/npc-gui
-wails3 generate bindings
-```
+   ```powershell
+   $env:GOFLAGS = "-tags=npcgui,mygo_nowebview"
+   go tool mygo build
+   ```
 
-生成结果位于 `frontend/bindings/`。
+   约省 0.1 MB，意义不大，但可以彻底不依赖 WebView2 代码。
 
-### 常用任务
+2. **UPX 压缩**（发布流程已启用，Windows 产物自动压缩）：
 
-```bash
-wails3 task --list            # 列出所有 Taskfile 任务
-wails3 task build             # 等价于 wails3 build
-wails3 task run               # 运行已构建的产物
-wails3 update build-assets    # 刷新 build/ 目录构建资产
-```
+   本地手动压：
 
-## 项目结构（v3）
+   ```powershell
+   go tool mygo build -skip-installer
+   upx --best --lzma bin\windows-amd64\npc-gui.exe
+   ```
+
+   22 MB → 约 **6.7 MB**（默认压缩约 8.1 MB）。`release.yml` 的 Windows job 会在打包 zip
+   前自动下载 UPX 5.3.0 并执行 `--best --lzma`。需要注意：
+
+   - 部分杀毒软件会对 UPX 壳报毒或直接拦截
+   - 启动时多一次解压，约慢几百毫秒
+   - UPX 会破坏已有签名；如果以后要签名，应在压缩之后再签
+   - 本来就没有符号表，崩溃栈定位不会更差
+
+3. **发布包已经会压缩**：22 MB 的 exe 打成 zip 约 9 MB。
+
+4. 想进一步缩小，只能裁剪 NPS 客户端依赖（KCP/FEC、GM TLS、beego 日志，
+   以及 `server/proxy` → `server/tool` → `gopsutil` 这条链），需要改动
+   `ehang.io/nps/client` 的导入结构，改动大且容易影响功能，一般不建议。
+
+`mygo.json` 里已通过 `resourcesExclude` 把图标 PNG 排除在安装目录之外，
+安装目录只保留 `npc-gui.exe`。
+
+## 项目结构
 
 ```
 cmd/npc/npc-gui/
-├── Taskfile.yml          # 根任务定义（APP_NAME、包管理器、端口）
-├── main.go               # 应用入口（application.New + 窗口 + 服务注册）
-├── app_bindings.go       # App 服务（前端可调用的绑定方法）
-├── tray.go               # 系统托盘（v3 内置 SystemTray）
-├── build/
-│   ├── config.yml        # 应用信息、版本、dev 模式配置
-│   ├── Taskfile.yml      # 公共任务（前端安装/构建、bindings 生成、图标）
-│   └── windows|darwin|linux/  # 各平台构建资产与打包模板
-└── frontend/
-    ├── bindings/         # wails3 generate bindings 生成（已提交）
-    ├── src/App.vue       # 主界面（import { App as AppAPI } from '../bindings/npc-gui/index.js'）
-    └── dist/             # 前端构建产物（embed 进二进制）
+├── mygo.json             # 应用名称、版本、打包配置
+├── main.go               # 应用入口（窗口生命周期、托盘、退出状态）
+├── ui.go                 # 原生界面（视图、状态刷新、对话框、操作）
+├── app_bindings.go       # App 状态与客户端管理逻辑
+├── tray.go               # 系统托盘
+├── update.go             # GitHub Release 检查与热更新
+├── logger.go             # 应用日志 / 客户端日志
+└── resources/            # 应用图标与托盘图标
 ```
 
 ## 构建标签
 
-- `npcgui`：GUI 客户端构建必须传入（排除 `server/proxy/tcp.go` 中的服务端隧道实现，见 `server/proxy/tcp_npcgui.go` 占位实现）
+- `npcgui`：GUI 客户端构建必须传入（排除 `server/proxy/tcp.go` 中的服务端隧道实现，
+  见 `server/proxy/tcp_npcgui.go` 占位实现）。MyGo CLI 会把 `GOFLAGS` 里的
+  `-tags=...` 传给底层 `go build`。
 
 ## 配置存储
 
@@ -131,3 +151,16 @@ cmd/npc/npc-gui/
 - macOS: `~/Library/Application Support/npc/npc_data.json`
 
 客户端日志默认保存在 `<配置目录>/npc/logs/`，可在设置中修改日志目录。
+日志页显示的是整个客户端进程的运行日志，格式与 npc 一致：
+
+```
+2026/11/19 16:16:30 [I] [client.go:104] Successful connection with server 127.0.0.1:8024
+```
+
+同时会写入：
+- `logs/npc-client.log`：上述文本格式的完整运行日志（与 npc 控制台/文件日志一致）
+- `logs/npc-client-<vkey>.log`：每个客户端单独的 JSON Lines 日志
+
+日志页支持按客户端过滤：下拉框显示【备注-vkey】。优先用 vkey / addr|key 精确匹配；
+同一地址只有一个客户端在运行时，再按地址匹配全局日志，避免同一地址的多个客户端串日志。
+日志文本可以选中后复制。

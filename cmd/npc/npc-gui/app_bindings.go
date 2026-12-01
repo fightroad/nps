@@ -15,13 +15,16 @@ import (
 
 	"ehang.io/nps/client"
 	"ehang.io/nps/lib/version"
-	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
 
 type App struct {
-	app    *application.App
-	window *application.WebviewWindow
-	tray   *application.SystemTray
+	window *mygo.Window
+	tray   *mygo.Tray
+
+	// ui 只在主线程（视图回调与 WhenReady）读写。
+	ui uiState
 }
 
 // ShortClient 与前端结构对应
@@ -59,47 +62,77 @@ var (
 	connType          = "tcp"
 )
 
-func NewApp(app *application.App, window *application.WebviewWindow) *App {
-	return &App{app: app, window: window}
-}
-
-func (a *App) ServiceStartup(ctx context.Context, options application.ServiceOptions) error {
-	// 初始化日志系统：应用日志走 slog，客户端日志走内存缓冲 + JSON 文件
+// startup 在应用就绪后创建主窗口并初始化托盘（由 mygo.App.WhenReady 调用）。
+func (a *App) startup() {
 	initAppLogger()
 
-	// 同步开机启动状态：检查配置与实际注册表是否一致
-	go func() {
-		store, err := loadPersistentStore()
-		if err == nil {
-			actualEnabled := isStartupEnabled()
-			if store.Settings.StartupEnabled && !actualEnabled {
-				// 配置说启用，但实际未启用，则启用之
-				slog.Info("同步开机启动状态：启用")
-				if err := enableStartup(); err != nil {
-					slog.Error("同步开机启动失败", "err", err)
-				}
-			} else if !store.Settings.StartupEnabled && actualEnabled {
-				// 配置说禁用，但实际已启用，则禁用之
-				slog.Info("同步开机启动状态：禁用")
-				if err := disableStartup(); err != nil {
-					slog.Error("同步开机启动失败", "err", err)
-				}
-			}
+	// 同步开机启动状态：检查配置与实际系统设置是否一致
+	go syncStartupState()
+
+	a.loadUISettings()
+	a.ui.editingIndex = -1
+	a.ui.icon, _ = ui.DecodeBitmap(windowIcon)
+	a.applyThemeMode()
+	a.refreshClients()
+	a.restoreClientStates()
+
+	a.window = mygo.NewWindow(mygo.WindowOptions{
+		Title:          "NPS 客户端",
+		Width:          1000,
+		Height:         600,
+		MinWidth:       1000,
+		MinHeight:      600,
+		TitleBarStyle:  mygo.TitleBarHidden,
+		TitleBarHeight: 40,
+		Content:        ui.View(a.view),
+	})
+
+	// 点击关闭按钮时隐藏窗口而不是退出（托盘应用常驻）
+	a.window.OnClose(func(e *mygo.CloseEvent) {
+		if isQuitting() {
+			return
 		}
-	}()
+		e.PreventDefault()
+		a.window.Hide()
+	})
+
+	// 标题栏图标 + 标题栏深浅色跟随应用主题。
+	_ = a.window.SetIcon(windowIcon)
+	a.syncTitleBar()
+	mygo.Theme.OnUpdated(func() {
+		if a.window == nil || a.window.IsDestroyed() {
+			return
+		}
+		a.syncTitleBar()
+		a.window.Invalidate()
+	})
 
 	a.startTray()
-	return nil
+
+	// 窗口重新显示时立即刷新一次状态。
+	a.window.OnShow(func() {
+		a.window.Update(a.refreshFromBackend)
+	})
+
+	// 启动时后台静默检查更新。
+	a.checkUpdate(true)
+	// 定时刷新客户端状态与日志。
+	go a.refreshLoop()
 }
 
-func (a *App) ServiceShutdown() error {
-	setQuitting()
-	closeAllLogStores()
-	if a.tray != nil {
-		a.tray.Destroy()
-		a.tray = nil
+// syncStartupState 让配置文件里的开机启动设置与系统实际状态保持一致。
+func syncStartupState() {
+	store, err := loadPersistentStore()
+	if err != nil {
+		return
 	}
-	return nil
+	actualEnabled := mygo.App.OpenAtLogin()
+	if store.Settings.StartupEnabled == actualEnabled {
+		return
+	}
+	if err := mygo.App.SetOpenAtLogin(store.Settings.StartupEnabled); err != nil {
+		slog.Error("同步开机启动失败", "enabled", store.Settings.StartupEnabled, "err", err)
+	}
 }
 
 func getLogsPath() string {
@@ -290,19 +323,11 @@ func (a *App) SaveGuiSettings(s GuiSettings) error {
 
 	// 如果开机启动设置发生变化，应用到系统
 	if oldStartupEnabled != s.StartupEnabled {
-		if s.StartupEnabled {
-			if err := enableStartup(); err != nil {
-				slog.Error("启用开机启动失败", "err", err)
-				return fmt.Errorf("启用开机启动失败: %v", err)
-			}
-			slog.Info("已启用开机启动")
-		} else {
-			if err := disableStartup(); err != nil {
-				slog.Error("禁用开机启动失败", "err", err)
-				return fmt.Errorf("禁用开机启动失败: %v", err)
-			}
-			slog.Info("已禁用开机启动")
+		if err := mygo.App.SetOpenAtLogin(s.StartupEnabled); err != nil {
+			slog.Error("设置开机启动失败", "enabled", s.StartupEnabled, "err", err)
+			return fmt.Errorf("设置开机启动失败: %v", err)
 		}
+		slog.Info("开机启动设置已应用", "enabled", s.StartupEnabled)
 	}
 
 	return nil
@@ -353,18 +378,20 @@ func (a *App) SelectDirectory() (string, error) {
 	slog.Info("默认目录", "dir", defaultDir)
 
 	// 打开目录选择对话框
-	dialog := a.app.Dialog.OpenFileWithOptions(&application.OpenFileDialogOptions{
-		CanChooseDirectories: true,
-		CanChooseFiles:       false,
-		Title:                "选择日志目录",
-		Directory:            defaultDir,
+	selected, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:      a.window,
+		Title:       "选择日志目录",
+		DefaultPath: defaultDir,
+		Directory:   true,
 	})
-	selectedDir, err := dialog.PromptForSingleSelection()
-
 	if err != nil {
 		slog.Error("打开目录选择对话框失败", "err", err)
 		return "", err
 	}
+	if len(selected) == 0 {
+		return "", nil
+	}
+	selectedDir := selected[0]
 
 	slog.Info("用户选择的目录", "dir", selectedDir)
 	return selectedDir, nil
@@ -393,13 +420,62 @@ func findShortcutIndex(name, addr, key string) int {
 	return -1
 }
 
-func (a *App) AddShortcut(arg string) error {
-	// accept a JSON string from frontend
-	var sc ShortClient
-	if err := json.Unmarshal([]byte(arg), &sc); err != nil {
-		return err
-	}
+func (a *App) AddShortcut(sc ShortClient) error {
 	addShortcut(sc)
+	return nil
+}
+
+// UpdateShortcut 修改已有客户端的配置；如果它正在运行，会用新配置自动重启。
+func (a *App) UpdateShortcut(oldName, oldAddr, oldKey string, updated ShortClient) error {
+	oldID := oldAddr + "|" + oldKey
+
+	shortcutsMu.Lock()
+	idx := -1
+	for i, it := range shortcuts {
+		if it.Name == oldName && it.Addr == oldAddr && it.Key == oldKey {
+			idx = i
+			continue
+		}
+		if it.Addr == updated.Addr && it.Key == updated.Key {
+			shortcutsMu.Unlock()
+			return errors.New("该客户端已存在，不能重复添加")
+		}
+	}
+	if idx == -1 {
+		shortcutsMu.Unlock()
+		return errors.New("客户端不存在")
+	}
+	shortcutsMu.Unlock()
+
+	runningMu.Lock()
+	_, wasRunning := running[oldID]
+	runningMu.Unlock()
+
+	if wasRunning {
+		_ = a.ToggleClient(oldName, oldAddr, oldKey, false, false)
+	}
+
+	shortcutsMu.Lock()
+	idx = -1
+	for i, it := range shortcuts {
+		if it.Name == oldName && it.Addr == oldAddr && it.Key == oldKey {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		shortcuts[idx] = updated
+		saveShortcutsLocked()
+	}
+	shortcutsMu.Unlock()
+
+	if idx < 0 {
+		return errors.New("客户端不存在")
+	}
+
+	if wasRunning {
+		return a.ToggleClient(updated.Name, updated.Addr, updated.Key, updated.TLS, true)
+	}
 	return nil
 }
 
@@ -442,6 +518,11 @@ func (a *App) AddShortcutFromBase64(s string) error {
 
 func (a *App) GetShortcuts() ([]ShortClient, error) {
 	loadShortcuts()
+	return snapshotShortcuts(), nil
+}
+
+// snapshotShortcuts 返回内存中的客户端列表及其运行状态，不重新读取配置文件。
+func snapshotShortcuts() []ShortClient {
 	shortcutsMu.Lock()
 	defer shortcutsMu.Unlock()
 	// populate running state
@@ -477,7 +558,7 @@ func (a *App) GetShortcuts() ([]ShortClient, error) {
 		}
 		res[i] = sc
 	}
-	return res, nil
+	return res
 }
 
 func (a *App) RemoveShortcut(name, addr, key string) error {
@@ -580,12 +661,12 @@ func startNpcClientWithContext(ctx context.Context, id, server, vkey string, tls
 	clientLogger := &trpcLogger{store: store}
 
 	client.SetTlsEnable(tlsEnable)
-	clientLogger.Info("启动 NPC 客户端: server=%s, vkey=%s, tls=%v", server, vkey, tlsEnable)
+	clientLogger.Info("the version of client is %s, the core version of client is %s,tls enable is %t", version.VERSION, version.GetVersion(), tlsEnable)
+	clientLogger.Info("start vkey:%s", vkey)
 
 	for {
 		select {
 		case <-ctx.Done():
-			clientLogger.Info("停止 NPC 客户端")
 			statusMu.Lock()
 			delete(clientConnected, id)
 			delete(clientAttempted, id)
@@ -600,8 +681,6 @@ func startNpcClientWithContext(ctx context.Context, id, server, vkey string, tls
 			return
 		default:
 		}
-
-		clientLogger.Info("连接服务器")
 
 		// 重置连接状态，准备新的连接尝试
 		statusMu.Lock()
@@ -625,7 +704,6 @@ func startNpcClientWithContext(ctx context.Context, id, server, vkey string, tls
 		go func() {
 			select {
 			case <-ctx.Done():
-				clientLogger.Info("Context 已取消，关闭客户端")
 				rpcClient.Close()
 			}
 		}()
@@ -635,7 +713,6 @@ func startNpcClientWithContext(ctx context.Context, id, server, vkey string, tls
 		// 检查 context 是否已取消
 		select {
 		case <-ctx.Done():
-			clientLogger.Info("停止 NPC 客户端")
 			statusMu.Lock()
 			delete(clientConnected, id)
 			delete(clientAttempted, id)
@@ -662,8 +739,6 @@ func monitorFirstConnection(ctx context.Context, id string, rpcClient *client.TR
 	initialTimeout := time.After(5 * time.Second)
 	connected := false
 
-	clientLogger := &trpcLogger{store: getClientLogStore(id)}
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -675,7 +750,6 @@ func monitorFirstConnection(ctx context.Context, id string, rpcClient *client.TR
 				clientConnected[id] = false
 				clientErrors[id] = "连接服务器失败，正在重新连接..."
 				statusMu.Unlock()
-				clientLogger.Error("连接服务器失败 (timeout)，将自动重连")
 			}
 			// 即使超时，也继续监听连接状态变化
 		case <-ticker.C:
@@ -688,7 +762,6 @@ func monitorFirstConnection(ctx context.Context, id string, rpcClient *client.TR
 					clientConnected[id] = true
 					delete(clientErrors, id)
 					statusMu.Unlock()
-					clientLogger.Info("客户端连接成功")
 					connected = true
 				}
 			} else {
@@ -698,7 +771,6 @@ func monitorFirstConnection(ctx context.Context, id string, rpcClient *client.TR
 					clientConnected[id] = false
 					clientErrors[id] = "连接已断开，正在重新连接..."
 					statusMu.Unlock()
-					clientLogger.Warn("客户端连接已断开")
 					connected = false
 				}
 			}
@@ -728,19 +800,4 @@ func getExecutablePath() (string, error) {
 		return "", err
 	}
 	return exePath, nil
-}
-
-// enableStartup 启用开机启动（跨平台）
-func enableStartup() error {
-	return enableStartupImpl()
-}
-
-// disableStartup 禁用开机启动（跨平台）
-func disableStartup() error {
-	return disableStartupImpl()
-}
-
-// isStartupEnabled 检查是否已启用开机启动（跨平台）
-func isStartupEnabled() bool {
-	return isStartupEnabledImpl()
 }
