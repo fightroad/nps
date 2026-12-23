@@ -1,4 +1,14 @@
 ﻿# 更新日志
+- 2026-12-23  v0.26.42
+  - 新增：
+    - 域名隧道支持 PROXY Protocol，SNI 透传场景可获取真实客户端 IP [#271](https://github.com/yisier/nps/issues/271)
+  - 修复：
+    - 修复 SOCKS5 UDP 缓冲池泄漏、畸形报文崩溃及 PROXY Protocol 在 IPv6/跨地址族下的发送异常
+    - 修复客户端启用/禁用状态重启后未持久化的问题 [#372](https://github.com/yisier/nps/pull/372)
+    - 隧道列表搜索支持按客户端 verify key 匹配
+  - 安全：
+    - 默认关闭 `public_vkey`，并在 local proxy 关闭时拒绝本地转发
+
 - 2026-11-19  v0.26.41
   - 优化：
     - GUI 客户端由 Wails 改为 MyGo
